@@ -5,24 +5,152 @@ use std::{
 
 pub type Hash = [u8; 32];
 
+const CHUNK_SIZE: usize = 64 * 1024; // 64 KB
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Node {
-    File(Arc<File>),
+    File(Arc<ChunkedFile>),
     Dir(Arc<Dir>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct File {
-    pub data: Vec<u8>,
+pub struct ChunkedFile {
+    pub size: usize,
+    pub chunks: Vec<Arc<Vec<u8>>>,
     pub cached_hash: OnceLock<Hash>,
 }
 
-impl File {
+impl ChunkedFile {
+    pub fn with_data(data: &[u8]) -> Self {
+        let chunks = data
+            .chunks(CHUNK_SIZE)
+            .map(|chunk| Arc::new(chunk.to_vec()))
+            .collect();
+
+        Self {
+            size: data.len(),
+            chunks,
+            cached_hash: OnceLock::new(),
+        }
+    }
+
+    pub fn read_all(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.size);
+
+        for chunk in &self.chunks {
+            let remaining = self.size - buf.len();
+            let take = chunk.len().min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+        }
+
+        buf
+    }
+
+    pub fn read_at(&self, offset: usize, buf: &mut [u8]) -> usize {
+        if buf.is_empty() || offset > self.size {
+            return 0;
+        }
+
+        // Clamp read length so we never read past the logical EOF (`self.file`)
+        let max_readable = (self.size - offset).min(buf.len());
+        let mut read = 0;
+
+        while read < max_readable {
+            let cursor = offset + read;
+            let chunk_idx = cursor / CHUNK_SIZE;
+            let byte_idx = cursor % CHUNK_SIZE;
+
+            let chunk = &self.chunks[chunk_idx];
+            let chunk_avail = chunk.len() - byte_idx;
+            let bytes_rem = max_readable - read;
+            let copy_len = bytes_rem.min(chunk_avail);
+
+            buf[read..(read + copy_len)].copy_from_slice(&chunk[byte_idx..(byte_idx + copy_len)]);
+
+            read += copy_len;
+        }
+
+        read
+    }
+
+    pub fn write_at(&mut self, offset: usize, data: &[u8]) -> usize {
+        if data.is_empty() {
+            return 0;
+        }
+
+        let total_size = offset + data.len();
+        if total_size > self.size {
+            self.grow_chunks(total_size);
+        }
+
+        // Copy `data` across one or more 64KB chunks using CoW
+        let mut written = 0;
+        while written < data.len() {
+            let cursor = offset + written;
+            let chunk_idx = cursor / CHUNK_SIZE;
+            let byte_idx = cursor % CHUNK_SIZE;
+            let chunk_avail = CHUNK_SIZE - byte_idx;
+            let bytes_rem = data.len() - written;
+            let copy_len = bytes_rem.min(chunk_avail);
+
+            // CoW: clone ONLY this 64 KB chunk if shared with a prior commit
+            let chunk = Arc::make_mut(&mut self.chunks[chunk_idx]);
+            chunk[byte_idx..(byte_idx + copy_len)]
+                .copy_from_slice(&data[written..(written + copy_len)]);
+
+            written += copy_len;
+        }
+
+        self.cached_hash = OnceLock::new();
+        written
+    }
+
+    fn grow_chunks(&mut self, new_size: usize) {
+        // Ensure enough chunks exist to cover `new_size`
+        let required_chunks = new_size.div_ceil(CHUNK_SIZE);
+        if self.chunks.len() < required_chunks {
+            // If the previous chunk is shorter than CHUNK_SIZE, pad it with zero first
+            if let Some(last) = self.chunks.last_mut()
+                && last.len() < CHUNK_SIZE
+            {
+                Arc::make_mut(last).resize(CHUNK_SIZE, 0);
+            }
+
+            // Fill any completely skipped intermediate chunk with full zero blocks
+            while self.chunks.len() + 1 < required_chunks {
+                self.chunks.push(Arc::new(vec![0; CHUNK_SIZE]));
+            }
+        }
+
+        // Ensure the final chunk has enough bytes to hold up to `end`
+        let last_idx = required_chunks - 1;
+        let needed_in_last = if new_size.is_multiple_of(CHUNK_SIZE) {
+            CHUNK_SIZE
+        } else {
+            new_size % CHUNK_SIZE
+        };
+
+        if self.chunks.len() < required_chunks {
+            // Allocate the brand new final chunk with only the exact bytes needed
+            self.chunks.push(Arc::new(vec![0; needed_in_last]));
+        } else if self.chunks[last_idx].len() < needed_in_last {
+            // Grow the existing final chunk in place (or via CoW) without shrinking it
+            Arc::make_mut(&mut self.chunks[last_idx]).resize(needed_in_last, 0);
+        }
+
+        self.size = new_size;
+    }
+
     pub fn hash(&self) -> Hash {
         *self.cached_hash.get_or_init(|| {
             let mut hasher = blake3::Hasher::new();
             hasher.update(b"FILE_NODE");
-            hasher.update(&self.data);
+            hasher.update(&(self.size as u64).to_le_bytes());
+
+            for chunk in &self.chunks {
+                hasher.update(chunk);
+            }
+
             *hasher.finalize().as_bytes()
         })
     }
@@ -91,7 +219,7 @@ impl CowVfs {
                 .or_insert_with(|| Node::Dir(Arc::new(Dir::default())));
 
             match entry {
-                Node::Dir(d) => node = Arc::make_mut(d),
+                Node::Dir(dir) => node = Arc::make_mut(dir),
                 Node::File(_) => return Err("Path segment is a file"),
             }
         }
@@ -99,21 +227,21 @@ impl CowVfs {
         Ok(())
     }
 
-    pub fn read_file(&self, path: &str) -> Result<&[u8], &'static str> {
+    pub fn read_file(&self, path: &str) -> Result<Vec<u8>, &'static str> {
         let parts = parse_path(path)?;
         let (file_name, dir_parts) = parts.split_last().ok_or("Cannot read root as file")?;
 
         let mut node = &self.root;
         for part in dir_parts {
             match node.entries.get(*part) {
-                Some(Node::Dir(d)) => node = d,
+                Some(Node::Dir(dir)) => node = dir,
                 Some(Node::File(_)) => return Err("Not a directory"),
                 None => return Err("Directory not found"),
             }
         }
 
         match node.entries.get(*file_name) {
-            Some(Node::File(f)) => Ok(&f.data),
+            Some(Node::File(file)) => Ok(file.read_all()),
             Some(Node::Dir(_)) => Err("Is a directory"),
             None => Err("File not found"),
         }
@@ -133,8 +261,8 @@ impl CowVfs {
                 .or_insert_with(|| Node::Dir(Arc::new(Dir::default())));
 
             match entry {
-                Node::Dir(d) => {
-                    node = Arc::make_mut(d);
+                Node::Dir(dir) => {
+                    node = Arc::make_mut(dir);
                     node.cached_hash = OnceLock::new();
                 }
                 Node::File(_) => return Err("Parent is a file"),
@@ -143,10 +271,7 @@ impl CowVfs {
 
         node.entries.insert(
             file_name.to_string(),
-            Node::File(Arc::new(File {
-                data,
-                cached_hash: OnceLock::new(),
-            })),
+            Node::File(Arc::new(ChunkedFile::with_data(&data))),
         );
 
         Ok(())
@@ -159,7 +284,7 @@ impl CowVfs {
         let mut node = Arc::make_mut(&mut self.root);
         for part in dir_parts {
             match node.entries.get_mut(*part) {
-                Some(Node::Dir(d)) => node = Arc::make_mut(d),
+                Some(Node::Dir(dir)) => node = Arc::make_mut(dir),
                 Some(Node::File(_)) => return Err("Not a directory"),
                 None => return Err("Directory not found"),
             }
@@ -308,5 +433,100 @@ mod tests {
                 .is_err()
         );
         assert!(vfs.read_file("/../secret").is_err());
+    }
+}
+
+#[cfg(test)]
+mod chunked_file_tests {
+    use super::*;
+
+    #[test]
+    fn cross_chunk_write_and_read() {
+        let mut file = ChunkedFile::default();
+
+        // Write 10 bytes right across the 64 KB boundary
+        let offset = CHUNK_SIZE - 4;
+        let payload = b"0123456789";
+        assert_eq!(file.write_at(offset, payload), 10);
+        assert_eq!(file.size, CHUNK_SIZE + 6);
+        assert_eq!(file.chunks.len(), 2);
+
+        // Read back across the boundary
+        let mut buf = [0u8; 10];
+        assert_eq!(file.read_at(offset, &mut buf), 10);
+        assert_eq!(&buf, payload);
+
+        // Verify skipped prefix (0..offset) was padded with zeros
+        let all = file.read_all();
+        assert_eq!(all.len(), CHUNK_SIZE + 6);
+        assert!(all[..offset].iter().all(|&b| b == 0));
+        assert_eq!(&all[offset..], payload);
+    }
+
+    #[test]
+    fn sparse_skip_pads_previous_unfull_chunk() {
+        let mut file = ChunkedFile::default();
+
+        // Write 2 bytes into chunk 0 (leaves chunk 0 unfull at len = 2)
+        file.write_at(0, b"HI");
+        assert_eq!(file.chunks[0].len(), 2);
+
+        // Skip past chunk 0 directly into chunk 1
+        let target_offset = CHUNK_SIZE + 3;
+        file.write_at(target_offset, b"OK");
+
+        // Chunk 0 MUST now be padded to full CHUNK_SIZE so offset stay aligned
+        assert_eq!(file.chunks[0].len(), CHUNK_SIZE);
+        assert_eq!(file.size, target_offset + 2);
+
+        // Verify "HI" is at 0..2, zeros fill 2..target_offset, and "OK" is at target_offset
+        let mut buf = [0u8; 2];
+        assert_eq!(file.read_at(0, &mut buf), 2);
+        assert_eq!(&buf, b"HI");
+
+        assert_eq!(file.read_at(target_offset, &mut buf), 2);
+        assert_eq!(&buf, b"OK");
+    }
+
+    #[test]
+    fn cow_chunk_sharing_across_clones() {
+        let mut file_v1 = ChunkedFile::default();
+
+        // Create a 2-chunk file (> 64 KB)
+        file_v1.write_at(0, &vec![b'A'; CHUNK_SIZE + 10]);
+        let hash_v1 = file_v1.hash();
+
+        // Clone file (simulating a snapshot/commit) and edit only chunk 1
+        let mut file_v2 = file_v1.clone();
+        file_v2.write_at(CHUNK_SIZE + 10, b"BBBB");
+
+        assert!(
+            Arc::ptr_eq(&file_v1.chunks[0], &file_v2.chunks[0]),
+            "Chunk 0 MUST still be the exact same Arc pointer (zero copy!)"
+        );
+
+        assert!(
+            !Arc::ptr_eq(&file_v1.chunks[1], &file_v2.chunks[1]),
+            "Chunk 1 MUST be a newly allocated Arc pointer"
+        );
+
+        // Verify v1 was untouched and hashed differ
+        assert_eq!(file_v1.hash(), hash_v1);
+        assert_ne!(file_v1.hash(), file_v2.hash());
+    }
+
+    #[test]
+    fn read_at_eof_and_clamping() {
+        let mut file = ChunkedFile::default();
+        file.write_at(0, b"hello");
+
+        // Reading past EOF returns 0 bytes
+        let mut buf = [0u8; 10];
+        assert_eq!(file.read_at(5, &mut buf), 0);
+        assert_eq!(file.read_at(10, &mut buf), 0);
+
+        // Reading with a buffer larger than remaining bytes clamp cleanly to EOF
+        assert_eq!(file.read_at(2, &mut buf), 3);
+        assert_eq!(&buf[..3], b"llo");
     }
 }
